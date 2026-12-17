@@ -182,6 +182,7 @@ static const MunitTest tests[] = {
   munit_void_test(test_nghttp2_http_head_method_upgrade_workaround),
   munit_void_test(
     test_nghttp2_http_no_rfc9113_leading_and_trailing_ws_validation),
+  munit_void_test(test_nghttp2_session_ob_syn_drain_on_max_concurrent_zero),
   munit_test_end(),
 };
 
@@ -14967,4 +14968,70 @@ void test_nghttp2_http_no_rfc9113_leading_and_trailing_ws_validation(void) {
   nghttp2_option_del(option);
 
   nghttp2_bufs_free(&bufs);
+}
+
+void test_nghttp2_session_ob_syn_drain_on_max_concurrent_zero(void) {
+  nghttp2_session *session;
+  nghttp2_session_callbacks callbacks = {
+    .on_frame_not_send_callback = on_frame_not_send_callback,
+  };
+  my_user_data ud = {0};
+  nghttp2_mem *mem = nghttp2_mem_default();
+  const uint8_t *datap;
+  nghttp2_ssize datalen;
+  nghttp2_frame frame;
+
+  /* Scenario 1: server push response HEADERS in ob_syn cancelled by
+     RST_STREAM while remote_settings.max_concurrent_streams == 0. */
+  assert_int(0, ==, nghttp2_session_server_new(&session, &callbacks, &ud));
+  session->remote_settings.max_concurrent_streams = 0;
+  open_recv_stream(session, 1);
+  open_sent_stream2(session, 2, NGHTTP2_STREAM_RESERVED);
+
+  assert_int(
+    0, ==, nghttp2_submit_response2(session, 2, resnv, ARRLEN(resnv), NULL));
+  assert_size(1, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+
+  nghttp2_frame_rst_stream_init(&frame.rst_stream, 2, NGHTTP2_CANCEL);
+  assert_int(0, ==, nghttp2_session_on_rst_stream_received(session, &frame));
+  nghttp2_frame_rst_stream_free(&frame.rst_stream);
+
+  assert_size(0, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+  assert_true(nghttp2_session_want_write(session));
+
+  datalen = nghttp2_session_mem_send2(session, &datap);
+  assert_ptrdiff(0, ==, datalen);
+  assert_int(1, ==, ud.frame_not_send_cb_called);
+  assert_int(NGHTTP2_ERR_STREAM_CLOSED, ==, ud.not_sent_error);
+  assert_size(0, ==, nghttp2_outbound_queue_size(&session->ob_reg));
+  assert_false(nghttp2_session_want_write(session));
+
+  nghttp2_session_del(session);
+
+  /* Scenario 2: client request HEADERS in ob_syn stranded after GOAWAY
+     while remote_settings.max_concurrent_streams == 0. */
+  memset(&ud, 0, sizeof(ud));
+  assert_int(0, ==, nghttp2_session_client_new(&session, &callbacks, &ud));
+  session->remote_settings.max_concurrent_streams = 0;
+
+  assert_int32(1, ==,
+               nghttp2_submit_request2(session, NULL, reqnv, ARRLEN(reqnv),
+                                       NULL, NULL));
+  assert_size(1, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+
+  nghttp2_frame_goaway_init(&frame.goaway, 0, NGHTTP2_NO_ERROR, NULL, 0);
+  assert_int(0, ==, nghttp2_session_on_goaway_received(session, &frame));
+  nghttp2_frame_goaway_free(&frame.goaway, mem);
+
+  assert_true(nghttp2_session_want_write(session));
+
+  datalen = nghttp2_session_mem_send2(session, &datap);
+  assert_ptrdiff(0, ==, datalen);
+  assert_int(1, ==, ud.frame_not_send_cb_called);
+  assert_int(NGHTTP2_ERR_START_STREAM_NOT_ALLOWED, ==, ud.not_sent_error);
+  assert_size(0, ==, nghttp2_outbound_queue_size(&session->ob_syn));
+  assert_false(nghttp2_session_want_read(session));
+  assert_false(nghttp2_session_want_write(session));
+
+  nghttp2_session_del(session);
 }

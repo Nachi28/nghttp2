@@ -179,5 +179,6 @@ munit_void_test_decl(test_nghttp2_http_push_promise)
 munit_void_test_decl(test_nghttp2_http_head_method_upgrade_workaround)
 munit_void_test_decl(
   test_nghttp2_http_no_rfc9113_leading_and_trailing_ws_validation)
+munit_void_test_decl(test_nghttp2_session_ob_syn_drain_on_max_concurrent_zero)
 
 #endif /* NGHTTP2_SESSION_TEST_H */

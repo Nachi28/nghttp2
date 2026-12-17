@@ -1390,6 +1390,22 @@ int nghttp2_session_close_stream(nghttp2_session *session, int32_t stream_id,
 
   is_my_stream_id = nghttp2_session_is_my_stream_id(session, stream_id);
 
+  /* Move queued push response HEADERS for this closed stream from
+     ob_syn to ob_reg so it is disposed of on the next send even when
+     SETTINGS_MAX_CONCURRENT_STREAMS=0 blocks ob_syn. */
+  if (is_my_stream_id && stream->state == NGHTTP2_STREAM_RESERVED) {
+    nghttp2_outbound_item *qitem, *prev;
+
+    for (prev = NULL, qitem = session->ob_syn.head; qitem;
+         prev = qitem, qitem = qitem->qnext) {
+      if (qitem->frame.hd.stream_id == stream_id) {
+        nghttp2_outbound_queue_remove(&session->ob_syn, prev, qitem);
+        nghttp2_outbound_queue_push(&session->ob_reg, qitem);
+        break;
+      }
+    }
+  }
+
   /* pushed streams which is not opened yet is not counted toward max
      concurrent limits */
   if ((stream->flags & NGHTTP2_STREAM_FLAG_PUSH)) {
@@ -2364,6 +2380,12 @@ static int session_prep_frame(nghttp2_session *session,
   }
 }
 
+static int session_can_pop_ob_syn(nghttp2_session *session) {
+  return !session_is_outgoing_concurrent_streams_max(session) ||
+         (session->goaway_flags & NGHTTP2_GOAWAY_RECV) ||
+         session_is_closing(session);
+}
+
 nghttp2_outbound_item *
 nghttp2_session_get_next_ob_item(nghttp2_session *session) {
   if (nghttp2_outbound_queue_top(&session->ob_urgent)) {
@@ -2374,7 +2396,7 @@ nghttp2_session_get_next_ob_item(nghttp2_session *session) {
     return nghttp2_outbound_queue_top(&session->ob_reg);
   }
 
-  if (!session_is_outgoing_concurrent_streams_max(session)) {
+  if (session_can_pop_ob_syn(session)) {
     if (nghttp2_outbound_queue_top(&session->ob_syn)) {
       return nghttp2_outbound_queue_top(&session->ob_syn);
     }
@@ -2405,7 +2427,7 @@ nghttp2_session_pop_next_ob_item(nghttp2_session *session) {
     return item;
   }
 
-  if (!session_is_outgoing_concurrent_streams_max(session)) {
+  if (session_can_pop_ob_syn(session)) {
     item = nghttp2_outbound_queue_top(&session->ob_syn);
     if (item) {
       nghttp2_outbound_queue_pop(&session->ob_syn);
@@ -7545,7 +7567,7 @@ int nghttp2_session_want_write(nghttp2_session *session) {
          nghttp2_outbound_queue_top(&session->ob_reg) ||
          (!session_sched_empty(session) && session->remote_window_size > 0) ||
          (nghttp2_outbound_queue_top(&session->ob_syn) &&
-          !session_is_outgoing_concurrent_streams_max(session));
+          session_can_pop_ob_syn(session));
 }
 
 int nghttp2_session_add_ping(nghttp2_session *session, uint8_t flags,
